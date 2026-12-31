@@ -9,6 +9,7 @@ A minimal app that turns a "vibe" description into Grateful Dead live-show recom
 - `index.html` — static single-page frontend, hosted on Netlify at `https://dead-vibe.netlify.app`. Calls the backend at `API_BASE`: `http://localhost:8000` when served locally, otherwise the Railway backend `https://web-production-310d6.up.railway.app`.
 - `requirements.txt` — Python dependencies.
 - `Procfile` — production start command (`uvicorn app:app`), used by hosts like Railway.
+- `netlify.toml` — Netlify build for the frontend: copies `index.html` into `public/` and publishes only that folder.
 
 ## Cursor Cloud specific instructions
 
