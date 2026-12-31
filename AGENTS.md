@@ -6,7 +6,7 @@ A minimal app that turns a "vibe" description into Grateful Dead live-show recom
 - `shows.db` — SQLite catalog of every Grateful Dead show date (~2,000+ rows). Built by `scripts/build_shows_db.py`; `/recommend` reads this at startup.
 - `shows_catalog.py` — smaller curated overlay (depth/tags for gateway/classic/deep). Used by the build script and as a fallback if `shows.db` is missing.
 - `scripts/build_shows_db.py` — downloads Deadgraph + archive.org metadata and writes `shows.db`.
-- `index.html` — static single-page frontend. Calls the backend at `API_BASE` (`http://localhost:8000`).
+- `index.html` — static single-page frontend, hosted on Netlify at `https://dead-vibe.netlify.app`. Calls the backend at `API_BASE`: `http://localhost:8000` when served locally, otherwise the Railway backend `https://web-production-310d6.up.railway.app`.
 - `requirements.txt` — Python dependencies.
 - `Procfile` — production start command (`uvicorn app:app`), used by hosts like Railway.
 
@@ -29,7 +29,8 @@ A minimal app that turns a "vibe" description into Grateful Dead live-show recom
 - `ALLOWED_ORIGINS` (optional) restricts CORS; defaults to `*`.
 
 ### Gotchas
-- The frontend hardcodes `const API_BASE = "http://localhost:8000"` in `index.html`. It only works against a backend reachable at that origin.
+- The Netlify site is deployed separately from this repo; Railway redeploys only the backend. The live page is an older copy that sends Today in Dead History as a `/recommend` prompt, so `/recommend` routes prompts that ask for shows "performed on <Month> <Day>" to the exact-date history path. A page served from localhost uses `http://localhost:8000`; override with `?api=` or `window.DEADVIBE_API`.
+- `shows.db` also lists studio sessions, rehearsals, TV tapings and "Various" rows. `CONCERTS` in `app.py` leaves them out of mood searches and history.
 - `/recommend` is rate-limited (10/min per IP) and caches identical requests for 6 hours in SQLite (`response_cache` table), so repeated identical prompts return cached results rather than re-calling Claude — and the cache survives restarts/hot reloads.
 - The frontend supports shareable links: `index.html?vibe=<prompt>[&era=...][&n=3..5]` auto-runs that search on load. The last results are also persisted to `localStorage` for 24h and can be reopened from the home screen.
 - Heard shows and favorites live in `localStorage` (`deadvibe_library`) and are sent on `/recommend` as `exclude_dates` and `favorite_dates`. Personal Favorites skips that filter and always returns the full `owner_picks.py` list. Share links do not include the tape box.
