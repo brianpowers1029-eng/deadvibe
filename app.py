@@ -241,22 +241,6 @@ def lookup_setlist(date_str: str) -> tuple[str, dict | None]:
     _setlist_cache_set(date_str, DATE_VERIFIED, setlist)
     return DATE_VERIFIED, setlist
 
-def _enrich_recommendation(rec: dict) -> None:
-    """Verify a recommendation's date and attach its real setlist.
-
-    Mutates only the passed-in dict, so it is safe to run concurrently across
-    recommendations. Archive.org IDs are intentionally NOT validated here —
-    Claude hallucinates most of them, and each metadata probe added seconds of
-    latency for little gain. The frontend builds a date-based search URL when
-    no ID is present.
-    """
-    status, setlist = lookup_setlist(rec.get("date"))
-    rec["setlist"] = setlist  # populated only when the date is verified
-    rec["date_verified"] = (status == DATE_VERIFIED)
-    rec["_date_status"] = status  # internal — stripped before returning
-    # Prefer a search link over a guessed identifier.
-    rec["archive_org_id"] = None
-
 # ── App ───────────────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
@@ -395,14 +379,30 @@ MONTH_NAMES = [
 ]
 HISTORY_MODEL = os.environ.get("HISTORY_MODEL", "claude-haiku-4-5")
 HISTORY_MAX_TOKENS = 1600
+HISTORY_RESULTS = 3
 # MM-DD entries rarely need refreshing; 30 days is plenty for a daily feature.
 HISTORY_CACHE_TTL_SECONDS = 30 * 24 * 60 * 60
+# Bump when the shape or source of history payloads changes. Rows written
+# under an older version are never read again.
+HISTORY_CACHE_VERSION = "catalog-v1"
 _history_locks: dict[str, threading.Lock] = {}
 _history_locks_guard = threading.Lock()
 
 
-def _history_cache_key(month: int, day: int) -> str:
+def _month_day(month: int, day: int) -> str:
     return f"{month:02d}-{day:02d}"
+
+
+def _history_cache_key(month: int, day: int) -> str:
+    return f"{HISTORY_CACHE_VERSION}:{_month_day(month, day)}"
+
+
+def _history_payload_on_date(payload: dict, month: int, day: int) -> bool:
+    suffix = "-" + _month_day(month, day)
+    return all(
+        (rec.get("date") or "").endswith(suffix)
+        for rec in payload.get("recommendations", [])
+    )
 
 
 def _history_cache_get(key: str) -> dict | None:
@@ -485,39 +485,7 @@ def _call_claude(system: str, user_message: str, *, model: str, max_tokens: int)
     return data
 
 
-def _enrich_all(recommendations: list[dict]) -> None:
-    if recommendations:
-        with ThreadPoolExecutor(max_workers=min(8, len(recommendations))) as pool:
-            list(pool.map(_enrich_recommendation, recommendations))
-
-
-def _verify_and_filter(data: dict) -> dict:
-    """Enrich recommendations, drop fabricated dates, and renumber ranks.
-
-    Each recommendation makes independent setlist.fm / archive.org calls, so
-    _enrich_all fans them out concurrently. Shows whose date setlist.fm
-    confirms never happened are dropped — this is how we stop the model from
-    inventing performances. Dates we simply couldn't check are kept but
-    flagged (date_verified=false) so the frontend can label them.
-    """
-    recommendations = data.get("recommendations", [])
-    if not recommendations:
-        return data
-
-    _enrich_all(recommendations)
-
-    kept = [r for r in recommendations if r.pop("_date_status", None) != DATE_NOT_FOUND]
-    dropped = len(recommendations) - len(kept)
-    if dropped:
-        log.info(f"Dropped {dropped} recommendation(s) with unverifiable/fabricated dates")
-    # Renumber ranks so the displayed list has no gaps after filtering.
-    for i, rec in enumerate(kept, start=1):
-        rec["rank"] = i
-    data["recommendations"] = kept
-    return data
-
-
-HISTORY_SYSTEM_PROMPT = """You are a Grateful Dead historian. Given a calendar month and day, return the best Grateful Dead live performances that occurred on that exact date in any year between 1965 and 1995.
+HISTORY_SYSTEM_PROMPT = """You are a Grateful Dead historian. The user message lists every Grateful Dead show in the catalog for one calendar date. Pick the best ones FROM THAT LIST and write the copy for them.
 
 Return ONLY valid JSON — no markdown fences, no commentary:
 {
@@ -525,9 +493,7 @@ Return ONLY valid JSON — no markdown fences, no commentary:
   "recommendations": [
     {
       "rank": 1,
-      "date": "1977-05-08",
-      "venue": "Barton Hall, Cornell University, Ithaca, NY",
-      "era": "Hiatus & Return (1975–1977)",
+      "date": "YYYY-MM-DD",
       "vibe_match": 92,
       "pitch": "1-2 sentences. Lead with a specific song, jam, or setlist fact. No vague praise.",
       "key_moments": ["Two specific moments — name songs, name what happened"],
@@ -540,35 +506,116 @@ Return ONLY valid JSON — no markdown fences, no commentary:
 }
 
 Rules:
-1. Real shows only — real dates, venues, and setlists.
-2. Return exactly 3 shows, ranked by overall quality (setlist, improvisation, recording availability).
-3. If few shows exist on this date, say so honestly in vibe_interpretation.
-4. Never use: transcendent, remarkable, devastating, stunning, beautiful.
-5. Return ONLY valid JSON.
+1. EVERY date MUST be copied exactly from the list. Never name a show from any other date.
+2. Do not include venue or era. Those are filled in from the catalog.
+3. Return the number of shows requested, ranked by overall quality (setlist, improvisation, recording availability).
+4. If the list is short, say so honestly in vibe_interpretation.
+5. Never use: transcendent, remarkable, devastating, stunning, beautiful.
+6. Return ONLY valid JSON.
 """
 
 
+def _shows_on_date(month: int, day: int) -> list[dict]:
+    suffix = "-" + _month_day(month, day)
+    return [s for s in SHOW_CATALOG if s["date"].endswith(suffix)]
+
+
+def _history_card(show: dict, rec: Optional[dict] = None) -> dict:
+    rec = dict(rec or {})
+    rec.update({
+        "date": show["date"],
+        "venue": show["venue"],
+        "era": show["era"],
+        "archive_org_id": show.get("archive_org_id") or None,
+        "date_verified": True,
+    })
+    rec.setdefault("vibe_match", None)
+    if not rec.get("pitch"):
+        rec["pitch"] = f"The band played {show['venue']} on this date."
+    rec.setdefault("key_moments", [])
+    rec.setdefault("recording_type", "Catalog")
+    rec.setdefault("recording_quality", "Stream the transfer on archive.org")
+    rec.setdefault("caveats", None)
+    return rec
+
+
 def _generate_history(month: int, day: int) -> dict:
+    """Shows from the catalog on this exact month-day, with model-written copy.
+
+    The model only ranks and describes shows we hand it. Any date it returns
+    that is not on the list is dropped, and venue/era always come from the
+    catalog, so the tab cannot show a night from a different date.
+    """
     month_name = MONTH_NAMES[month - 1]
+    on_date = _shows_on_date(month, day)
+    if not on_date:
+        return {
+            "vibe_interpretation": f"The Grateful Dead never played on {month_name} {day}.",
+            "recommendations": [],
+            "deeper_cut": "Try Describe my mood for a show to put on tonight.",
+        }
+
+    want = min(HISTORY_RESULTS, len(on_date))
+    by_date = {s["date"]: s for s in on_date}
     user_message = (
-        f"Find the 3 best Grateful Dead shows performed on {month_name} {day} "
-        f"(any year from 1965 to 1995). Rank by setlist strength, improvisation, "
-        f"and recording availability."
+        f"Calendar date: {month_name} {day}.\n"
+        f"Number of shows requested: {want}\n"
+        f"Every catalog show on this date ({len(on_date)}). date | venue | era:\n"
+        + "\n".join(f"- {s['date']} | {s['venue']} | {s['era']}" for s in on_date)
     )
-    log.info(f"Generating Dead history for {month_name} {day} via {HISTORY_MODEL}...")
-    data = _call_claude(
-        HISTORY_SYSTEM_PROMPT,
-        user_message,
-        model=HISTORY_MODEL,
-        max_tokens=HISTORY_MAX_TOKENS,
-    )
-    return _verify_and_filter(data)
+    log.info(f"Generating Dead history for {month_name} {day} via {HISTORY_MODEL} ({len(on_date)} shows)...")
+    try:
+        data = _call_claude(
+            HISTORY_SYSTEM_PROMPT,
+            user_message,
+            model=HISTORY_MODEL,
+            max_tokens=HISTORY_MAX_TOKENS,
+        )
+    except HTTPException as e:
+        log.warning(f"History copy failed for {month_name} {day}: {e.detail}")
+        data = {}
+
+    kept = []
+    seen = set()
+    for rec in data.get("recommendations", []) or []:
+        date = (rec.get("date") or "").strip()
+        if date not in by_date or date in seen:
+            continue
+        seen.add(date)
+        kept.append(_history_card(by_date[date], rec))
+        if len(kept) >= want:
+            break
+    for show in on_date:
+        if len(kept) >= want:
+            break
+        if show["date"] not in seen:
+            seen.add(show["date"])
+            kept.append(_history_card(show))
+
+    if kept:
+        def _attach(rec: dict) -> None:
+            _, setlist = lookup_setlist(rec["date"])
+            rec["setlist"] = setlist
+
+        with ThreadPoolExecutor(max_workers=min(8, len(kept))) as pool:
+            list(pool.map(_attach, kept))
+    for i, rec in enumerate(kept, start=1):
+        rec["rank"] = i
+
+    interpretation = (data.get("vibe_interpretation") or "").strip()
+    if not interpretation:
+        interpretation = f"The Grateful Dead played {len(on_date)} shows on {month_name} {day}."
+    return {
+        "vibe_interpretation": interpretation,
+        "recommendations": kept,
+        "deeper_cut": data.get("deeper_cut") or None,
+    }
 
 
 def _get_or_generate_history(month: int, day: int) -> dict:
     key = _history_cache_key(month, day)
     cached = _history_cache_get(key)
-    if cached is not None:
+    if cached is not None and _history_payload_on_date(cached, month, day):
         log.info(f"History cache hit: {key}")
         return cached
 
@@ -576,7 +623,7 @@ def _get_or_generate_history(month: int, day: int) -> dict:
     with lock:
         # Another thread may have populated the cache while we waited.
         cached = _history_cache_get(key)
-        if cached is not None:
+        if cached is not None and _history_payload_on_date(cached, month, day):
             return cached
         data = _generate_history(month, day)
         _history_cache_set(key, data)
@@ -1095,7 +1142,10 @@ def history_today(
     now = datetime.now()
     m = month if month is not None else now.month
     d = day if day is not None else now.day
-    if not (1 <= m <= 12 and 1 <= d <= 31):
+    # 2000 is a leap year, so February 29 is accepted.
+    try:
+        datetime(2000, m, d)
+    except ValueError:
         raise HTTPException(400, "Invalid month or day")
     return _get_or_generate_history(m, d)
 
