@@ -82,6 +82,17 @@ def _load_show_catalog() -> tuple[list[dict], dict[str, dict], set[str]]:
 
 SHOW_CATALOG, SHOWS_BY_DATE, CATALOG_DATES = _load_show_catalog()
 
+# The source data also lists studio sessions, rehearsals, radio spots,
+# compilations and "Various"/"Unknown" placeholder rows. They are not
+# concerts, so they are never offered as a show to put on. "Radio" alone is
+# not enough: Radio City Music Hall is a real venue.
+_NOT_A_CONCERT = re.compile(
+    r"\b(studios?|sessions?|outtakes|re\w*rsals?|various|interview|compilation|"
+    r"promos?|apology ad|radio show|treats|ace's|backstage)\b|^unknown",
+    re.IGNORECASE,
+)
+CONCERTS = [s for s in SHOW_CATALOG if not _NOT_A_CONCERT.search(s.get("venue") or "")]
+
 # ── Anthropic Client ──────────────────────────────────────────────────────────
 client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 
@@ -384,7 +395,7 @@ HISTORY_RESULTS = 3
 HISTORY_CACHE_TTL_SECONDS = 30 * 24 * 60 * 60
 # Bump when the shape or source of history payloads changes. Rows written
 # under an older version are never read again.
-HISTORY_CACHE_VERSION = "catalog-v1"
+HISTORY_CACHE_VERSION = "catalog-v2"
 _history_locks: dict[str, threading.Lock] = {}
 _history_locks_guard = threading.Lock()
 
@@ -515,9 +526,29 @@ Rules:
 """
 
 
+_HISTORY_PROMPT_RE = re.compile(
+    r"\b(?:performed|played)\s+on\s+(" + "|".join(MONTH_NAMES) + r")\s+(\d{1,2})\b",
+    re.IGNORECASE,
+)
+
+
+def _history_date_in_prompt(prompt: str) -> Optional[tuple[int, int]]:
+    """(month, day) when a prompt asks for shows played on one calendar date."""
+    match = _HISTORY_PROMPT_RE.search(prompt or "")
+    if not match:
+        return None
+    month = [m.lower() for m in MONTH_NAMES].index(match.group(1).lower()) + 1
+    day = int(match.group(2))
+    try:
+        datetime(2000, month, day)
+    except ValueError:
+        return None
+    return month, day
+
+
 def _shows_on_date(month: int, day: int) -> list[dict]:
     suffix = "-" + _month_day(month, day)
-    return [s for s in SHOW_CATALOG if s["date"].endswith(suffix)]
+    return [s for s in CONCERTS if s["date"].endswith(suffix)]
 
 
 def _history_card(show: dict, rec: Optional[dict] = None) -> dict:
@@ -920,7 +951,7 @@ def _select_candidates(
     # Favorites are served only by the Personal Favorites button. A mood
     # search never sees those dates, so the model cannot swap in a favorite
     # or apologize for one that missed the shortlist.
-    shows = [s for s in SHOW_CATALOG if s["date"] not in OWNER_DATES]
+    shows = [s for s in CONCERTS if s["date"] not in OWNER_DATES]
     if era:
         era_l = era.lower()
         filtered = [
@@ -979,7 +1010,7 @@ def _fill_shortlist(chosen: list[dict], pool_size: int, blocked: Optional[set[st
     skip = blocked or set()
     have = {show["date"] for show in chosen}
     rest = [
-        show for show in SHOW_CATALOG
+        show for show in CONCERTS
         if show["date"] not in have
         and show["date"] not in OWNER_DATES
         and show["date"] not in skip
@@ -1165,6 +1196,15 @@ def recommend(request: Request, payload: VibeRequest):
         raise HTTPException(400, "Prompt cannot be empty")
     if len(payload.prompt) > MAX_PROMPT_CHARS:
         raise HTTPException(413, f"Prompt too long (max {MAX_PROMPT_CHARS} characters)")
+
+    # Older copies of the page ask for "Today in Dead History" through this
+    # endpoint, naming the viewer's local date in the prompt. The mood
+    # shortlist has no idea about calendar dates, so answer from the exact
+    # month-day history path instead, ahead of the response cache.
+    on_date = _history_date_in_prompt(payload.prompt)
+    if on_date:
+        log.info(f"History request via /recommend — {on_date[0]:02d}-{on_date[1]:02d}")
+        return _get_or_generate_history(*on_date)
 
     want = max(3, min(5, payload.num_results))
     exclude = _clean_catalog_dates(payload.exclude_dates)

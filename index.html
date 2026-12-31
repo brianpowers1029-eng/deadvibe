@@ -1288,10 +1288,12 @@
 // ════════════════════════════════════════════════════════════════
 // CONFIG
 // ════════════════════════════════════════════════════════════════
-// API origin. Defaults to the local dev backend, but can be overridden for
-// deploys WITHOUT editing this file, via either:
+// API origin. A page served from localhost or a file talks to the local dev
+// backend; anywhere else (the hosted site) talks to the production backend on
+// Railway. Override either with:
 //   • a ?api=https://your-api.example.com URL query param (persisted), or
 //   • setting window.DEADVIBE_API before this script runs.
+const PRODUCTION_API = "https://web-production-310d6.up.railway.app";
 const API_BASE = (() => {
   try {
     const qs = new URLSearchParams(location.search).get('api');
@@ -1299,7 +1301,9 @@ const API_BASE = (() => {
     const saved = localStorage.getItem('deadvibe_api');
     if (saved) return saved;
   } catch (_) { /* localStorage unavailable (e.g. private mode) — fall through */ }
-  return window.DEADVIBE_API || "http://localhost:8000";
+  if (window.DEADVIBE_API) return window.DEADVIBE_API;
+  const local = location.protocol === 'file:' || ['localhost', '127.0.0.1', ''].includes(location.hostname);
+  return local ? "http://localhost:8000" : PRODUCTION_API;
 })();
 
 // Tip jar: set this to your Ko-fi / Buy Me a Coffee / PayPal.me URL to show a
