@@ -1,0 +1,5 @@
+# The Netlify site serves only the static page. The backend (app.py,
+# shows.db) runs on Railway, so it is kept out of the published folder.
+[build]
+  command = "mkdir -p public && cp index.html public/"
+  publish = "public"

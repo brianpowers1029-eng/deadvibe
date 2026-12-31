@@ -11,6 +11,9 @@ data/cache/
 # Environment
 .env
 
+# Netlify build output (see netlify.toml)
+public/
+
 # shows.db IS committed — it's the runtime catalog of ~2k GD dates.
 # Rebuild with: python3 scripts/build_shows_db.py
 data/cache/
